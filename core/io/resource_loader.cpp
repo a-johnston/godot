@@ -55,6 +55,32 @@
 #define print_lt(m_text)
 #endif
 
+// Calls other threads hand over to the main thread while completing loads. The main thread makes them
+// on its next message queue flush, or sooner if it is waiting on a load meanwhile, since the thread
+// waiting for them may be the one doing that load.
+static Mutex main_thread_handover_mutex;
+static LocalVector<Callable> main_thread_handover;
+// The condition variable the main thread is waiting on for a load, if any, for a thread handing calls
+// over to wake it. Guarded by the thread load mutex.
+static ConditionVariable *main_thread_load_wait = nullptr;
+
+static bool _is_main_thread_handover_pending() {
+	MutexLock lock(main_thread_handover_mutex);
+	return !main_thread_handover.is_empty();
+}
+
+static void _process_main_thread_handover() {
+	DEV_ASSERT(Thread::is_main_thread());
+	LocalVector<Callable> calls;
+	{
+		MutexLock lock(main_thread_handover_mutex);
+		calls = std::move(main_thread_handover);
+	}
+	for (const Callable &call : calls) {
+		call.call();
+	}
+}
+
 Ref<ResourceFormatLoader> ResourceLoader::loader[ResourceLoader::MAX_LOADERS];
 
 int ResourceLoader::loader_count = 0;
@@ -262,6 +288,13 @@ void ResourceLoader::LoadToken::clear() {
 	if (task_to_await) {
 		int load_nesting_backup = load_nesting;
 		load_nesting = 0;
+		if (Thread::is_main_thread()) {
+			// The task may in turn be waiting for the main thread to take over some resource changed connections.
+			while (!WorkerThreadPool::get_singleton()->is_task_completed(task_to_await)) {
+				_process_main_thread_handover();
+				OS::get_singleton()->delay_usec(1000);
+			}
+		}
 		WorkerThreadPool::get_singleton()->wait_for_task_completion(task_to_await);
 		DEV_ASSERT(load_nesting == 0);
 		load_nesting = load_nesting_backup;
@@ -489,6 +522,11 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 				// This is not the most optimal thing to do, but it is safe. Either the
 				// dependency will complete soon, or will block soon when we can safely
 				// yield.
+				if (Thread::is_main_thread()) {
+					// The thread doing the load may in turn be waiting for the main thread
+					// to take over some resource changed connections.
+					_process_main_thread_handover();
+				}
 				OS::get_singleton()->delay_usec(1000);
 			}
 		} while (wait && status == THREAD_LOAD_IN_PROGRESS && !cleaning_tasks);
@@ -520,15 +558,22 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 		// do it ourselves anyway
 	}
 
-	// Thread-safe either if it's the current thread or a brand new one.
+	// A thread other than the main one without a message queue of its own is not inside a load of its own,
+	// even if one is waiting further down its stack: the worker pool runs other tasks during such waits, each
+	// with the default message queue. Run this as the thread's outermost load, then, with a fresh load state
+	// and a message queue of its own, so that its deferred calls stay on the thread doing the load.
 	CallQueue *own_mq_override = nullptr;
-	if (load_nesting == 0) {
-		if (!Thread::is_main_thread()) {
-			// Let the caller thread use its own, for added flexibility. Provide one otherwise.
-			if (MessageQueue::get_singleton() == MessageQueue::get_main_singleton()) {
-				own_mq_override = memnew(CallQueue);
-				MessageQueue::set_thread_singleton_override(own_mq_override);
-			}
+	int load_nesting_backup = load_nesting;
+	HashMap<int, HashMap<String, Ref<Resource>>> res_ref_overrides_backup;
+	if (!Thread::is_main_thread()) {
+		if (MessageQueue::get_singleton() == MessageQueue::get_main_singleton()) {
+			own_mq_override = memnew(CallQueue);
+			MessageQueue::set_thread_singleton_override(own_mq_override);
+			res_ref_overrides_backup = std::move(res_ref_overrides);
+			load_nesting = 0;
+		}
+		if (load_nesting == 0) {
+			// A caller thread with a message queue of its own keeps using it, for added flexibility.
 			set_current_thread_safe_for_nodes(true);
 		}
 	}
@@ -644,6 +689,12 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 		// with the task later.
 		load_task.status = THREAD_LOAD_FAILED;
 		thread_load_mutex.unlock();
+		if (own_mq_override) {
+			MessageQueue::set_thread_singleton_override(nullptr);
+			memdelete(own_mq_override);
+			res_ref_overrides = std::move(res_ref_overrides_backup);
+			load_nesting = load_nesting_backup;
+		}
 		return;
 	}
 
@@ -674,11 +725,12 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 	// It's safe now to let the task go in case no one else was grabbing the token.
 	load_task.load_token->unreference();
 
-	if (load_nesting == 0) {
-		if (own_mq_override) {
-			MessageQueue::set_thread_singleton_override(nullptr);
-			memdelete(own_mq_override);
-		}
+	if (own_mq_override) {
+		MessageQueue::set_thread_singleton_override(nullptr);
+		memdelete(own_mq_override);
+		DEV_ASSERT(load_nesting == 0);
+		res_ref_overrides = std::move(res_ref_overrides_backup);
+		load_nesting = load_nesting_backup;
 	}
 
 	curr_load_task = curr_load_task_backup;
@@ -1081,9 +1133,24 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 				if (!load_task.cond_var) {
 					load_task.cond_var = memnew(ConditionVariable);
 				}
+				bool is_main_thread = Thread::is_main_thread();
 				load_task.awaiters_count++;
 				do {
+					if (is_main_thread) {
+						// The thread doing the load may in turn be waiting for the main thread to take over some
+						// resource changed connections. It wakes the main thread when it hands them over.
+						if (_is_main_thread_handover_pending()) {
+							p_thread_load_lock.temp_unlock();
+							_process_main_thread_handover();
+							p_thread_load_lock.temp_relock();
+							continue;
+						}
+						main_thread_load_wait = load_task.cond_var;
+					}
 					load_task.cond_var->wait(p_thread_load_lock);
+					if (is_main_thread) {
+						main_thread_load_wait = nullptr;
+					}
 					DEV_ASSERT(thread_load_tasks.has(p_load_token.local_path) && p_load_token.get_reference_count());
 				} while (load_task.need_wait);
 				load_task.awaiters_count--;
@@ -1131,16 +1198,27 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 					}
 				}
 			} else {
-				// On non-main threads, we have to queue and call it done when processed.
+				// On non-main threads, we have to hand them over and call it done when processed.
 				if (!load_task_ptr->resource_changed_connections.is_empty()) {
-					for (const ThreadLoadTask::ResourceChangedConnection &rcc : load_task_ptr->resource_changed_connections) {
-						if (rcc.callable.is_valid()) {
-							MessageQueue::get_main_singleton()->push_callable(callable_mp(rcc.source, &Resource::connect_changed).bind(rcc.callable, rcc.flags));
+					CoreBind::Semaphore done;
+					{
+						MutexLock handover_lock(main_thread_handover_mutex);
+						for (const ThreadLoadTask::ResourceChangedConnection &rcc : load_task_ptr->resource_changed_connections) {
+							if (rcc.callable.is_valid()) {
+								main_thread_handover.push_back(callable_mp(rcc.source, &Resource::connect_changed).bind(rcc.callable, rcc.flags));
+							}
+						}
+						if (!import_thread) { // Main thread is blocked by initial resource reimport, do not wait.
+							main_thread_handover.push_back(callable_mp(&done, &CoreBind::Semaphore::post).bind(1));
 						}
 					}
-					if (!import_thread) { // Main thread is blocked by initial resource reimport, do not wait.
-						CoreBind::Semaphore done;
-						MessageQueue::get_main_singleton()->push_callable(callable_mp(&done, &CoreBind::Semaphore::post).bind(1));
+					MessageQueue::get_main_singleton()->push_callable(callable_mp_static(&_process_main_thread_handover));
+					p_thread_load_lock.temp_relock();
+					if (main_thread_load_wait) {
+						main_thread_load_wait->notify_all();
+					}
+					p_thread_load_lock.temp_unlock();
+					if (!import_thread) {
 						done.wait();
 					}
 				}

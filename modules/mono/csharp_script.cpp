@@ -1166,10 +1166,14 @@ bool CSharpLanguage::setup_csharp_script_binding(CSharpScriptBinding &r_script_b
 
 	ERR_FAIL_NULL_V(strong_gchandle.value, false);
 
-	r_script_binding.inited = true;
 	r_script_binding.type_name = type_name;
 	r_script_binding.gchandle = MonoGCHandleData(strong_gchandle, gdmono::GCHandleType::STRONG_HANDLE);
 	r_script_binding.owner = p_object;
+
+	// Published last: the reference callback and get_instance_binding_with_setup read the binding without
+	// the language bind mutex, and must not see it initialized before its GC handle is set.
+	std::atomic_thread_fence(std::memory_order_release);
+	r_script_binding.inited = true;
 
 	// Tie managed to unmanaged
 	RefCounted *rc = Object::cast_to<RefCounted>(p_object);
@@ -1201,7 +1205,10 @@ void *CSharpLanguage::_instance_binding_create_callback(void *, void *p_instance
 		return (void *)match;
 	}
 
+	// The owner is set before the binding is published, as another thread can change the owner's refcount, and so
+	// run the reference callback, before get_instance_binding_with_setup sets the binding up.
 	CSharpScriptBinding script_binding;
+	script_binding.owner = (Object *)p_instance;
 
 	return (void *)csharp_lang->insert_script_binding((Object *)p_instance, script_binding);
 }
@@ -1265,6 +1272,7 @@ GDExtensionBool CSharpLanguage::_instance_binding_reference_callback(void *p_tok
 	if (!script_binding.inited) {
 		return refcount == 0;
 	}
+	std::atomic_thread_fence(std::memory_order_acquire);
 
 	if (p_reference) {
 		// Refcount incremented
@@ -1340,6 +1348,8 @@ void *CSharpLanguage::get_instance_binding_with_setup(Object *p_object) {
 			if (!script_binding.inited) { // Another thread may have set it up
 				CSharpLanguage::get_singleton()->setup_csharp_script_binding(script_binding, p_object);
 			}
+		} else {
+			std::atomic_thread_fence(std::memory_order_acquire);
 		}
 	}
 
